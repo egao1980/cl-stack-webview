@@ -3,15 +3,22 @@
   :description "System webview natives (WebView2, WKWebView, WebKitGTK), a thin CFFI layer and the helper executable for cl-stack UI backends"
   :author "Nikolai Matiushev"
   :license "MIT"
+  :defsystem-depends-on ("asdf-native")
   :depends-on ("cffi" "bordeaux-threads" "float-features")
   :serial t
   :pathname "src"
-  ;; Contract stub. The implementation adds :defsystem-depends-on ("asdf-native"), the
-  ;; (:native-library "cl-stack-webview" :env "CL_STACK_WEBVIEW_NATIVE") component and the
-  ;; files after it (docs/capabilities/cl-stack-webview.md in cl-stack, \"Loading\").
   :components ((:file "package")
                (:file "conditions")
-               (:file "api"))
+               ;; $CL_STACK_WEBVIEW_NATIVE, native/ (overlay), lib/<os>-<arch>/ (checkout).
+               ;; :optional: a missing library is a warning here and then, in "load",
+               ;; the error WEBVIEW-LIBRARY-MISSING with USE-VALUE and CONTINUE.
+               (:native-library "cl-stack-webview" :env "CL_STACK_WEBVIEW_NATIVE" :optional t)
+               (:file "ffi")
+               (:file "natives")
+               (:file "window")
+               (:file "helper")
+               ;; The load-time steps: LOAD-NATIVES, then CHECK-RUNTIME.
+               (:file "load"))
   :in-order-to ((test-op (test-op "cl-stack-webview/tests"))))
 
 (defsystem "cl-stack-webview/tests"
