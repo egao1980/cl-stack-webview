@@ -1,0 +1,93 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: cl-stack-webview-test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SBCL_VERSION: 2.6.7
+  ROSWELL_VERSION: "26.02.116"
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  # macOS: self-hosted first, hosted when the Mac is away or for a fork's pull
+  # request (cl-repository#253, #255). Rules: cl-repository
+  # .github/actions/macos-runner.
+  route:
+    runs-on: ubuntu-latest
+    outputs:
+      map: ${{ steps.mac.outputs.map }}
+    steps:
+      - id: mac
+        uses: egao1980/cl-repository/.github/actions/macos-runner@main
+        with:
+          mode: ${{ vars.SELF_HOSTED_MACOS }}
+
+  # The tests that open a window are opt-in (CL_STACK_WEBVIEW_WINDOW_TESTS) and
+  # are not enabled on any runner here: hosted Windows and macOS runners have
+  # no usable desktop session for them, and on Linux (Xvfb) they wait for
+  # webview-capture, which the window and helper tests use. Without the
+  # variable those tests skip; the library, the helper, the load-time checks,
+  # versions and conditions are tested on all three.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform_os: linux
+            platform_arch: amd64
+          - os: macos-latest
+            platform_os: darwin
+            platform_arch: arm64
+          - os: windows-latest
+            platform_os: windows
+            platform_arch: amd64
+
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.os] || matrix.os }}
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 build-essential pkg-config curl libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Build webview natives (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          chmod +x scripts/build-webview.sh
+          ./scripts/build-webview.sh
+
+      - name: Build webview natives (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/build-webview.ps1
+
+      - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
+        with:
+          sbcl-version: ${{ env.SBCL_VERSION }}
+          roswell-version: ${{ env.ROSWELL_VERSION }}
+
+      - uses: egao1980/cl-repository/.github/actions/ci@main
+        with:
+          phase: install
+          system: cl-stack-webview
+
+      - uses: egao1980/cl-repository/.github/actions/ci@main
+        with:
+          phase: test
+          system: cl-stack-webview

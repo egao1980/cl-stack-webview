@@ -1,0 +1,131 @@
+# Build the webview natives (library + helper, full matrix) + publish via the
+# cl-repository reusable workflow.
+name: Publish OCI Package
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version, upstream + revision (input, else v* tag, else .asd :version)"
+        required: false
+        default: ""
+      registry:
+        description: "OCI registry (default: ghcr.io)"
+        required: false
+        default: "ghcr.io"
+
+jobs:
+  # macOS: self-hosted first, hosted when the Mac is away or for a fork's pull
+  # request (cl-repository#253, #255). Rules: cl-repository
+  # .github/actions/macos-runner.
+  route:
+    runs-on: ubuntu-latest
+    outputs:
+      map: ${{ steps.mac.outputs.map }}
+    steps:
+      - id: mac
+        uses: egao1980/cl-repository/.github/actions/macos-runner@main
+        with:
+          mode: ${{ vars.SELF_HOSTED_MACOS }}
+
+  # Package version = webview/webview version + package revision. Input, else
+  # the v* tag, else the .asd :version. The webview source the natives are
+  # built from is pinned by SHA-256 in the build scripts, not taken from here.
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: ver
+        shell: bash
+        run: |
+          V="${{ inputs.version }}"
+          if [ -z "$V" ] && [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          if [ -z "$V" ]; then
+            V="$(sed -nE 's/^[[:space:]]*:version[[:space:]]+"([^"]+)".*/\1/p' cl-stack-webview.asd | head -1)"
+          fi
+          [ -n "$V" ] || { echo "could not resolve package version" >&2; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "package version=$V"
+
+  build:
+    needs: [route, resolve-version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+            runner: ubuntu-latest
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - os: darwin
+            arch: arm64
+            runner: macos-latest
+          - os: windows
+            arch: amd64
+            runner: windows-latest
+
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.runner] || matrix.runner }}
+    env:
+      # The self-hosted Mac runs a newer macOS than hosted runners: pin the
+      # minimum so both build the same natives (cl-repository#255).
+      MACOSX_DEPLOYMENT_TARGET: "26.0"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build deps (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 build-essential pkg-config curl libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Build webview natives (Unix)
+        if: matrix.os != 'windows'
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          chmod +x scripts/build-webview.sh
+          ./scripts/build-webview.sh
+          mkdir -p native-bundle
+          cp -a "lib/${{ matrix.os }}-${{ matrix.arch }}/." native-bundle/
+
+      - name: Build webview natives (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          .\scripts\build-webview.ps1
+          New-Item -ItemType Directory -Force -Path native-bundle | Out-Null
+          Copy-Item -Path "lib\${{ matrix.os }}-${{ matrix.arch }}\*" -Destination native-bundle -Recurse -Force
+
+      - name: Upload native artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-${{ matrix.os }}-${{ matrix.arch }}
+          path: native-bundle/
+
+  publish:
+    needs: [build, resolve-version]
+    permissions:
+      contents: read
+      packages: write
+    uses: egao1980/cl-repository/.github/workflows/publish-native-package.yml@main
+    with:
+      package-name: cl-stack-webview
+      version: ${{ needs.resolve-version.outputs.version }}
+      registry: ${{ inputs.registry || 'ghcr.io' }}
+      # c/ carries the ABI header: a test reads it, and it is the specification.
+      source-paths: |
+        cl-stack-webview.asd
+        src
+        c
+        LICENSE
+        README.md
+        NOTICE
+    secrets: inherit
