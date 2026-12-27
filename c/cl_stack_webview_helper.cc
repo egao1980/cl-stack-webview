@@ -435,6 +435,8 @@ const char *code_message(int code) {
     return "not supported on this platform";
   case CLSW_ERROR_TIMEOUT:
     return "timed out";
+  case CLSW_ERROR_WRONG_THREAD:
+    return "wrong thread";
   default:
     return "failed";
   }

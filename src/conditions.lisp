@@ -41,11 +41,16 @@ RUNTIME names it, DIRECTORY is the *RUNTIME-DIRECTORY* in effect or NIL."))
 
 (define-condition webview-wrong-thread (webview-error)
   ((operation :initarg :operation :reader webview-error-operation)
-   (webview :initarg :webview :reader webview-error-webview))
+   (webview :initarg :webview :initform nil :reader webview-error-webview))
   (:report (lambda (c s)
-             (format s "cl-stack-webview: ~(~A~) must be called on the UI thread of ~A; use WEBVIEW-DISPATCH."
-                     (webview-error-operation c) (webview-error-webview c))))
-  (:documentation "A UI-thread-only operation was called on another thread."))
+             (if (webview-error-webview c)
+                 (format s "cl-stack-webview: ~(~A~) must be called on the UI thread of ~A; use WEBVIEW-DISPATCH."
+                         (webview-error-operation c) (webview-error-webview c))
+                 (format s "cl-stack-webview: ~(~A~): the web engine belongs to the thread that made the first webview, for the life of the process. Make every webview on that thread."
+                         (webview-error-operation c)))))
+  (:documentation "A UI-thread-only operation was called on another thread.
+Operation :CREATE and webview NIL (Linux): MAKE-WEBVIEW was called on another
+thread than the first one; GTK and WebKit were not called."))
 
 (define-condition webview-destroyed (webview-error)
   ((operation :initarg :operation :reader webview-error-operation)

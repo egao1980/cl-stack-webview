@@ -49,6 +49,7 @@ extern "C" {
 #define CLSW_ERROR_MISSING_RUNTIME -5
 #define CLSW_ERROR_UNSUPPORTED -100
 #define CLSW_ERROR_TIMEOUT -101
+#define CLSW_ERROR_WRONG_THREAD -102
 
 /* Size hints of clsw_set_size (webview_hint_t). */
 #define CLSW_HINT_NONE 0
@@ -93,6 +94,12 @@ CLSW_API int clsw_runtime_version(const char *runtime_directory, char *buffer,
  * runtime_directory as for clsw_runtime_version. On success *out is the new
  * webview. Returns CLSW_ERROR_MISSING_RUNTIME without opening a window when
  * the engine is missing.
+ *
+ * Linux: WebKitGTK is used from one thread for the life of the process, the
+ * thread of the first clsw_create that found a display. On any other thread
+ * this returns CLSW_ERROR_WRONG_THREAD, before any call of GTK or WebKit,
+ * also after the first webview was destroyed or its thread has ended.
+ * Webviews made one after the other on that thread work.
  */
 CLSW_API int clsw_create(int debug, const char *runtime_directory,
                          clsw_webview **out);
@@ -113,7 +120,8 @@ CLSW_API int clsw_terminate(clsw_webview *w);
  * run in the order they were made. */
 CLSW_API int clsw_dispatch(clsw_webview *w, clsw_dispatch_fn fn, void *arg);
 
-/* UI thread. */
+/* UI thread. Linux: CLSW_ERROR_INVALID_STATE once the user has closed the
+ * window; clsw_set_size the same. */
 CLSW_API int clsw_set_title(clsw_webview *w, const char *title);
 
 /* UI thread. Width and height are logical pixels. hint is a CLSW_HINT_. */
@@ -126,8 +134,8 @@ CLSW_API int clsw_navigate(clsw_webview *w, const char *url);
  * Capture what the web view shows as a PNG. UI thread. Blocks, running the
  * toolkit loop, until the image is ready or timeout_ms passed
  * (CLSW_ERROR_TIMEOUT). On success *data points to *size bytes that the
- * caller frees with clsw_free. CLSW_ERROR_CANCELED when the loop was
- * terminated meanwhile (the termination stays in effect).
+ * caller frees with clsw_free. The time limit also holds when the page never
+ * paints. CLSW_ERROR_CANCELED when the loop was terminated meanwhile (the termination stays in effect).
  * CLSW_ERROR_UNSUPPORTED on a build without CLSW_FEATURE_CAPTURE.
  */
 CLSW_API int clsw_capture_png(clsw_webview *w, int timeout_ms,

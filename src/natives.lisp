@@ -131,11 +131,14 @@ LOAD-NATIVES' restarts, then, when the caller continued, without any."
 
 (defun check-code (operation code &key directory)
   "T when CODE is CLSW_OK. CLSW_ERROR_MISSING_RUNTIME signals
-WEBVIEW-RUNTIME-MISSING for DIRECTORY, any other code WEBVIEW-CALL-ERROR."
+WEBVIEW-RUNTIME-MISSING for DIRECTORY, CLSW_ERROR_WRONG_THREAD (only :CREATE
+gets it) WEBVIEW-WRONG-THREAD, any other code WEBVIEW-CALL-ERROR."
   (cond ((zerop code) t)
         ((= code +error-missing-runtime+)
          (error 'webview-runtime-missing
                 :platform (platform) :runtime (runtime-name) :directory directory))
+        ((= code +error-wrong-thread+)
+         (error 'webview-wrong-thread :operation operation :webview nil))
         (t
          (error 'webview-call-error
                 :operation operation :code code
