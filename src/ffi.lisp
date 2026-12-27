@@ -43,6 +43,8 @@
 (defconstant +abi-version+ 1 "CLSW_ABI_VERSION this binding was written for.")
 (defconstant +error-invalid-state+ -3)
 (defconstant +error-missing-runtime+ -5)
+
+(defconstant +error-wrong-thread+ -102)
 (defconstant +feature-capture+ 1)
 
 (defparameter *code-messages*

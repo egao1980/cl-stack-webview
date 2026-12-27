@@ -31,8 +31,8 @@ jobs:
 
   # The tests that open a window are opt-in (CL_STACK_WEBVIEW_WINDOW_TESTS) and
   # are not enabled on any runner here: hosted Windows and macOS runners have
-  # no usable desktop session for them, and on Linux (Xvfb) they wait for
-  # webview-capture, which the window and helper tests use. Without the
+  # no usable desktop session for them, and on Linux they need a virtual
+  # display (Xvfb), which this job does not start. Without the
   # variable those tests skip; the library, the helper, the load-time checks,
   # versions and conditions are tested on all three.
   test:

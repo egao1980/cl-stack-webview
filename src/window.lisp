@@ -83,7 +83,9 @@ before the thread (rule 7 names every operation)."
 Sets TITLE and the size (logical pixels) and starts loading URL when given.
 DEBUG enables the engine's developer tools. Signals WEBVIEW-RUNTIME-MISSING,
 without opening a window, when the engine is missing; the restart USE-VALUE
-takes another runtime directory (NIL: the installed runtime) and retries."
+takes another runtime directory (NIL: the installed runtime) and retries.
+On Linux every webview of a process is made on the thread that made the first
+one; elsewhere this signals WEBVIEW-WRONG-THREAD (webview NIL), no window."
   (check-type url (or null string))
   (check-type title (or null string))
   (check-type width (integer 1))

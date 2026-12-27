@@ -47,7 +47,7 @@ Package `cl-stack-webview`. Depends on `cffi`, `bordeaux-threads`, `float-featur
 | `(runtime-name)` | `"Microsoft Edge WebView2 Runtime"`, `"WebKitGTK"`, `"WKWebView"` |
 | `(runtime-version &key (directory *runtime-directory*))` | the engine's version string; opens no window |
 | `(check-runtime)` | `(runtime-version)` with the extra restart `continue`; the load-time step |
-| `(webview-features)` | a list of keywords; `:capture` where `webview-capture` works (Windows) |
+| `(webview-features)` | a list of keywords; `:capture` where `webview-capture` works (Windows, Linux) |
 
 ### Windows
 
@@ -67,7 +67,7 @@ Package `cl-stack-webview`. Depends on `cffi`, `bordeaux-threads`, `float-featur
 
 Rules:
 
-1. The UI thread is the thread that called `make-webview`; the UI operations signal `webview-wrong-thread` elsewhere. On macOS it must be the initial thread.
+1. The UI thread is the thread that called `make-webview`; the UI operations signal `webview-wrong-thread` elsewhere. On macOS it must be the initial thread. **On Linux one thread makes every webview of the process** (see below).
 2. Thunks dispatched from one thread run in the order they were dispatched, each once, on the UI thread, inside `webview-run`. Thunks still queued at `webview-destroy` are dropped.
 3. No thunk runs inside `webview-capture`; thunks that come up meanwhile run after it has returned, order kept.
 4. A thunk runs inside a `continue` restart ("return from the dispatched thunk"); a handler bound around `webview-run` sees its conditions. A thunk must not unwind out of `webview-run` any other way: the frames between are C++.
@@ -75,6 +75,17 @@ Rules:
 6. After `webview-run` returns the webview is still alive: destroy it. A webview runs its loop once.
 7. After `webview-destroy` every operation signals `webview-destroyed`, except `webview-destroy` and `webview-terminate` (NIL) and the two predicates.
 8. No C varargs anywhere in the ABI. 9. Strings cross the FFI as UTF-8.
+
+### Linux: one thread for the life of the process
+
+WebKitGTK belongs to the thread that first used it, for as long as the process lives; WebKit aborts the process when another one makes a web view, also after the first window is gone and after its thread has ended. GTK 3 has the same rule for the thread of `gtk_init`. So:
+
+- The first `make-webview` that finds a display claims its thread. On any other thread `make-webview` signals `webview-wrong-thread` (operation `:create`, `webview-error-webview` NIL) before it calls GTK or WebKit.
+- Windows one after the other on that thread work. Keep that thread for windows, and do not end it if another window may follow. A program that cannot promise this uses the helper: its window has a process of its own.
+- The binding sees only its own calls. If another library in the process has already started GTK or WebKitGTK, make webviews on that library's thread.
+- Once the user has closed the window, `webview-set-title`, `webview-set-size` and `webview-capture` signal `webview-call-error` (invalid state).
+
+`webview-capture` on Linux is WebKit's snapshot of the visible page. Before the first page has come it waits for it. After a resize it waits up to half a second for the window to have the new size. TIMEOUT ends the wait in every case, also when a server never answers or a script never returns.
 
 Other conditions (all `webview-error`): `webview-call-error` (operation keyword, `CLSW_ERROR_` code, message; also a capture that timed out or was cancelled by termination), `webview-unsupported` (`webview-capture` where `:capture` is not a feature).
 
@@ -147,15 +158,19 @@ The system version is the webview/webview version plus a package revision: `0.12
 cl-repo test --system cl-stack-webview
 ```
 
-Rove, 22 tests. Tests that open a window are opt-in: set `CL_STACK_WEBVIEW_WINDOW_TESTS` (not empty, not `0`) in a desktop session; otherwise they are skipped with that reason. Every window a test opens is destroyed by the test.
+Rove, 32 tests. Tests that open a window are opt-in: set `CL_STACK_WEBVIEW_WINDOW_TESTS` (not empty, not `0`) in a desktop session, or on Linux under a virtual display (`xvfb-run`, with `GDK_BACKEND=x11` and no `WAYLAND_DISPLAY`); otherwise they are skipped with that reason. Every window a test opens is destroyed by the test.
 
-## Platforms (0.12.0.2)
+On Linux with SBCL 2.5.2, `helper-refuses-bad-arguments` can fail with `Memory fault at (nil) (pc=(nil), ...)`, where `sp` is `fp` - 8. That is a fault in SBCL, not in this library: a child process ended during a garbage collection ([process-backend-uiop#82](https://github.com/egao1980/process-backend-uiop/issues/82)). A failure with any other signature is not this fault.
+
+## Platforms (0.12.0.3)
 
 | | Windows amd64 | Linux amd64, arm64 | macOS arm64 |
 |---|---|---|---|
 | Library, helper, load, versions, conditions | yes | yes | yes |
-| `webview-capture`, the helper's `capture` | yes | not yet (`:capture` is not a feature) | not yet |
-| Window tests | yes | wait for capture | wait for capture and an initial-thread runner |
+| `webview-capture`, the helper's `capture` | yes | yes | not yet (`:capture` is not a feature) |
+| Window tests | yes | yes, on amd64, under Xvfb | wait for capture and an initial-thread runner |
+
+Linux: up to 0.12.0.2 no window opened. webview/webview 0.12.0 reports an error for every size on GTK, so the helper ended with code 4 and `make-webview` signalled.
 
 ## License
 

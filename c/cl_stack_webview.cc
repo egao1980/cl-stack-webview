@@ -33,6 +33,10 @@
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 
+#if defined(_WIN32) || defined(WEBVIEW_GTK)
+#define CLSW_HAS_CAPTURE 1
+#endif
+
 #define CLSW_STRINGIFY_1(x) #x
 #define CLSW_STRINGIFY(x) CLSW_STRINGIFY_1(x)
 
@@ -68,6 +72,14 @@ struct clsw_webview {
   bool draining = false;
   bool quit_sent = false;
   int hold = 0; /* clsw_capture_png calls on the stack */
+#if defined(WEBVIEW_GTK)
+  /* UI thread only. A page was asked for and none has come yet: */
+  bool awaiting_page = false;
+  /* The size last asked for, until a capture has seen it take effect: */
+  bool awaiting_size = false;
+  int width = 0;
+  int height = 0;
+#endif
 };
 
 namespace {
@@ -150,6 +162,12 @@ void drain(clsw_webview *w) {
     guard([&] { return to_code(w->wv->terminate()); });
   }
 }
+
+#if defined(CLSW_HAS_CAPTURE)
+bool cancelled(const clsw_webview *w) {
+  return w->terminated.load() && !w->finished;
+}
+#endif
 
 #if defined(_WIN32)
 
@@ -305,10 +323,6 @@ private:
   std::atomic<ULONG> m_references{1};
 };
 
-bool cancelled(const clsw_webview *w) {
-  return w->terminated.load() && !w->finished;
-}
-
 /* Run the message loop until STATE is done, the deadline, or termination.
  * Wake-ups dispatched here return at once: w->hold is set. */
 int pump_until_done(clsw_webview *w, const capture_state &state,
@@ -420,7 +434,220 @@ int capture_png(clsw_webview *w, int timeout_ms,
   return code;
 }
 
-#endif /* _WIN32 */
+#elif defined(WEBVIEW_GTK)
+
+/* WebKitGTK is used from one thread for the life of the process: the thread
+ * that initialized it, which the first web view does. WebKit says so in
+ * WTF/wtf/generic/MainThreadGeneric.cpp and aborts the process elsewhere
+ * (RELEASE_ASSERT(RunLoop::isMain())); GTK 3 asks for the thread of gtk_init.
+ * The mark is thread local, not a stored thread id: the system may give the
+ * id of an ended thread to a new one, and WebKit still aborts there. */
+thread_local bool toolkit_thread = false;
+
+/* Claim the toolkit for this thread, or say that another one has it. Nothing
+ * is claimed when there is no display: WebKit was not touched then. */
+int claim_toolkit() {
+  static std::mutex mutex;
+  static bool claimed = false;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (claimed) {
+    return toolkit_thread ? CLSW_OK : CLSW_ERROR_WRONG_THREAD;
+  }
+  if (!gtk_init_check(nullptr, nullptr)) {
+    return CLSW_ERROR_UNSPECIFIED;
+  }
+  toolkit_thread = true;
+  claimed = true;
+  return CLSW_OK;
+}
+
+/* The window, or NULL once the user has closed it. */
+GtkWindow *live_window(clsw_webview *w) {
+  auto window = w->wv->window();
+  return window.ok() && window.value() ? GTK_WINDOW(window.value()) : nullptr;
+}
+
+/* Never NULL: the engine holds a reference until it is deleted. */
+WebKitWebView *web_view(clsw_webview *w) {
+  return WEBKIT_WEB_VIEW(w->wv->browser_controller().value());
+}
+
+void on_load_changed(WebKitWebView *, WebKitLoadEvent event, gpointer data) {
+  /* FINISHED without COMMITTED: a load that ended with no page. */
+  if (event == WEBKIT_LOAD_COMMITTED || event == WEBKIT_LOAD_FINISHED) {
+    static_cast<clsw_webview *>(data)->awaiting_page = false;
+  }
+}
+
+/* Makes a blocking iteration of the default context return at least every
+ * 50 ms, so that deadlines are looked at. */
+class ticker {
+public:
+  ticker() : m_source(g_timeout_source_new(50)) {
+    g_source_set_callback(
+        m_source, [](gpointer) -> gboolean { return G_SOURCE_CONTINUE; },
+        nullptr, nullptr);
+    g_source_attach(m_source, nullptr);
+  }
+  ~ticker() {
+    g_source_destroy(m_source);
+    g_source_unref(m_source);
+  }
+  ticker(const ticker &) = delete;
+  ticker &operator=(const ticker &) = delete;
+
+private:
+  GSource *m_source;
+};
+
+/* Run the main loop until DONE says so, the deadline (monotonic
+ * microseconds), termination, or the end of the window. Wake-ups dispatched
+ * here return at once: w->hold is set. */
+template <typename Done>
+int pump_until(clsw_webview *w, gint64 deadline, Done done) {
+  ticker tick;
+  for (;;) {
+    if (!live_window(w)) {
+      /* The user closed it. The engine's own quit may be used up in here,
+       * so clsw_run must not start its loop afterwards. */
+      w->terminated.store(true);
+      return w->finished ? CLSW_ERROR_INVALID_STATE : CLSW_ERROR_CANCELED;
+    }
+    if (cancelled(w)) {
+      return CLSW_ERROR_CANCELED;
+    }
+    if (done()) {
+      return CLSW_OK;
+    }
+    if (g_get_monotonic_time() >= deadline) {
+      return CLSW_ERROR_TIMEOUT;
+    }
+    g_main_context_iteration(nullptr, TRUE);
+  }
+}
+
+/* Let the loop run for MILLISECONDS between two attempts. */
+int pump_for(clsw_webview *w, int milliseconds, gint64 deadline) {
+  gint64 until =
+      g_get_monotonic_time() + milliseconds * G_GINT64_CONSTANT(1000);
+  int code = pump_until(w, until < deadline ? until : deadline,
+                        [] { return false; });
+  return code == CLSW_ERROR_TIMEOUT ? CLSW_OK : code;
+}
+
+struct surface_deleter {
+  void operator()(cairo_surface_t *surface) const {
+    cairo_surface_destroy(surface);
+  }
+};
+using surface_ptr = std::unique_ptr<cairo_surface_t, surface_deleter>;
+
+struct capture_state {
+  bool done = false;
+  surface_ptr surface;
+};
+
+/* The state is shared, so an answer that arrives after a timeout touches
+ * only the heap. */
+void on_snapshot(GObject *source, GAsyncResult *result, gpointer data) {
+  std::unique_ptr<std::shared_ptr<capture_state>> state(
+      static_cast<std::shared_ptr<capture_state> *>(data));
+  GError *error = nullptr;
+  (*state)->surface.reset(webkit_web_view_get_snapshot_finish(
+      WEBKIT_WEB_VIEW(source), result, &error));
+  g_clear_error(&error);
+  (*state)->done = true;
+}
+
+/* One snapshot into SURFACE. CLSW_ERROR_UNSPECIFIED: the engine failed this
+ * attempt. The web process answers, so a page that keeps it busy answers
+ * late or never: the deadline ends the wait. */
+int capture_once(clsw_webview *w, gint64 deadline, surface_ptr &surface) {
+  auto state = std::make_shared<capture_state>();
+  GCancellable *cancellable = g_cancellable_new();
+  webkit_web_view_get_snapshot(
+      web_view(w), WEBKIT_SNAPSHOT_REGION_VISIBLE, WEBKIT_SNAPSHOT_OPTIONS_NONE,
+      cancellable, on_snapshot, new std::shared_ptr<capture_state>(state));
+  int code = pump_until(w, deadline, [&] { return state->done; });
+  if (code != CLSW_OK) {
+    g_cancellable_cancel(cancellable);
+  }
+  g_object_unref(cancellable);
+  if (code == CLSW_OK) {
+    if (!state->surface ||
+        cairo_surface_status(state->surface.get()) != CAIRO_STATUS_SUCCESS) {
+      return CLSW_ERROR_UNSPECIFIED;
+    }
+    surface = std::move(state->surface);
+  }
+  return code;
+}
+
+/* A resize goes to the display server and back, then to the web process.
+ * True when the view, which fills the window, has the size asked for and
+ * SURFACE shows all of it. The size of the window says too little: it is new
+ * before the view is laid out again, and an old picture fits the old view. */
+bool settled(clsw_webview *w, cairo_surface_t *surface) {
+  GtkWidget *view = GTK_WIDGET(web_view(w));
+  if (w->awaiting_size && (gtk_widget_get_allocated_width(view) != w->width ||
+                           gtk_widget_get_allocated_height(view) != w->height)) {
+    return false;
+  }
+  int scale = gtk_widget_get_scale_factor(view);
+  return cairo_surface_get_type(surface) != CAIRO_SURFACE_TYPE_IMAGE ||
+         (cairo_image_surface_get_width(surface) ==
+              gtk_widget_get_allocated_width(view) * scale &&
+          cairo_image_surface_get_height(surface) ==
+              gtk_widget_get_allocated_height(view) * scale);
+}
+
+cairo_status_t append_png(void *closure, const unsigned char *data,
+                          unsigned int length) {
+  try {
+    auto *bytes = static_cast<std::vector<unsigned char> *>(closure);
+    bytes->insert(bytes->end(), data, data + length);
+    return CAIRO_STATUS_SUCCESS;
+  } catch (...) {
+    return CAIRO_STATUS_WRITE_ERROR;
+  }
+}
+
+int capture_png(clsw_webview *w, int timeout_ms,
+                std::vector<unsigned char> &bytes) {
+  gint64 deadline =
+      g_get_monotonic_time() + timeout_ms * G_GINT64_CONSTANT(1000);
+  /* Before the first page there is nothing to show. */
+  int code = pump_until(w, deadline, [w] { return !w->awaiting_page; });
+  if (code != CLSW_OK) {
+    return code;
+  }
+  /* A window manager may refuse the size, and scroll bars may take some of
+   * the view: after half a second the picture is taken as it is. */
+  gint64 patience = g_get_monotonic_time() + 500 * G_GINT64_CONSTANT(1000);
+  surface_ptr surface;
+  for (;;) {
+    code = capture_once(w, deadline, surface);
+    gint64 now = g_get_monotonic_time();
+    if (code == CLSW_OK) {
+      if (settled(w, surface.get()) || now >= patience || now >= deadline) {
+        w->awaiting_size = false;
+        break;
+      }
+    } else if (code != CLSW_ERROR_UNSPECIFIED || now >= deadline) {
+      return code; /* the last attempt's failure is the result */
+    }
+    code = pump_for(w, 50, deadline);
+    if (code != CLSW_OK) {
+      return code;
+    }
+  }
+  return cairo_surface_write_to_png_stream(surface.get(), append_png, &bytes) ==
+                 CAIRO_STATUS_SUCCESS
+             ? CLSW_OK
+             : CLSW_ERROR_UNSPECIFIED;
+}
+
+#endif /* WEBVIEW_GTK */
 
 } // namespace
 
@@ -441,7 +668,7 @@ const char *clsw_runtime_name(void) {
 }
 
 int clsw_features(void) {
-#if defined(_WIN32)
+#if defined(CLSW_HAS_CAPTURE)
   return CLSW_FEATURE_CAPTURE;
 #else
   return 0;
@@ -516,10 +743,20 @@ int clsw_create(int debug, const char *runtime_directory, clsw_webview **out) {
       return CLSW_ERROR_MISSING_RUNTIME;
     }
 #endif
+#if defined(WEBVIEW_GTK)
+    int claimed = claim_toolkit();
+    if (claimed != CLSW_OK) {
+      return claimed; /* no window was opened, WebKit was not called */
+    }
+#endif
     std::unique_ptr<clsw_webview> w(new clsw_webview);
     w->self = std::make_shared<anchor>();
     w->self->w = w.get();
     w->wv = new webview::webview(debug != 0, nullptr);
+#if defined(WEBVIEW_GTK)
+    g_signal_connect(web_view(w.get()), "load-changed",
+                     G_CALLBACK(on_load_changed), w.get());
+#endif
     *out = w.release();
     return CLSW_OK;
   });
@@ -537,6 +774,9 @@ int clsw_destroy(clsw_webview *w) {
     std::lock_guard<std::mutex> lock(w->mutex);
     w->queue.clear();
   }
+#if defined(WEBVIEW_GTK)
+  g_signal_handlers_disconnect_by_data(web_view(w), w);
+#endif
   /* webview's destructor runs the loop once more; nothing of ours can run. */
   int code = guard([&]() -> int {
     delete w->wv;
@@ -609,6 +849,11 @@ int clsw_set_title(clsw_webview *w, const char *title) {
   if (!w || !title) {
     return CLSW_ERROR_INVALID_ARGUMENT;
   }
+#if defined(WEBVIEW_GTK)
+  if (!live_window(w)) {
+    return CLSW_ERROR_INVALID_STATE; /* the engine would report success */
+  }
+#endif
   return guard([&] { return to_code(w->wv->set_title(title)); });
 }
 
@@ -617,9 +862,28 @@ int clsw_set_size(clsw_webview *w, int width, int height, int hint) {
       hint > CLSW_HINT_FIXED) {
     return CLSW_ERROR_INVALID_ARGUMENT;
   }
+#if defined(WEBVIEW_GTK)
+  if (!live_window(w)) {
+    return CLSW_ERROR_INVALID_STATE;
+  }
+#endif
   return guard([&] {
-    return to_code(
+    int code = to_code(
         w->wv->set_size(width, height, static_cast<webview_hint_t>(hint)));
+#if defined(WEBVIEW_GTK)
+    /* webview 0.12.0 sets the size on GTK and then returns "Invalid hint"
+     * for every hint (fixed after 0.12.0). The hint was checked above, so
+     * here this one code says nothing. Any other error stays an error. */
+    if (code == CLSW_ERROR_INVALID_ARGUMENT) {
+      code = CLSW_OK;
+    }
+    if (code == CLSW_OK) {
+      w->awaiting_size = hint == CLSW_HINT_NONE;
+      w->width = width;
+      w->height = height;
+    }
+#endif
+    return code;
   });
 }
 
@@ -627,7 +891,14 @@ int clsw_navigate(clsw_webview *w, const char *url) {
   if (!w || !url) {
     return CLSW_ERROR_INVALID_ARGUMENT;
   }
-  return guard([&] { return to_code(w->wv->navigate(url)); });
+  return guard([&] {
+#if defined(WEBVIEW_GTK)
+    if (!webkit_web_view_get_uri(web_view(w))) {
+      w->awaiting_page = true; /* the first page of this webview */
+    }
+#endif
+    return to_code(w->wv->navigate(url));
+  });
 }
 
 int clsw_capture_png(clsw_webview *w, int timeout_ms, unsigned char **data,
@@ -637,7 +908,7 @@ int clsw_capture_png(clsw_webview *w, int timeout_ms, unsigned char **data,
   }
   *data = nullptr;
   *size = 0;
-#if defined(_WIN32)
+#if defined(CLSW_HAS_CAPTURE)
   if (cancelled(w)) {
     return CLSW_ERROR_CANCELED; /* no nested loop once termination was asked */
   }
