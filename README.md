@@ -160,7 +160,7 @@ cl-repo test --system cl-stack-webview
 
 Rove, 32 tests. Tests that open a window are opt-in: set `CL_STACK_WEBVIEW_WINDOW_TESTS` (not empty, not `0`) in a desktop session, or on Linux under a virtual display (`xvfb-run`, with `GDK_BACKEND=x11` and no `WAYLAND_DISPLAY`); otherwise they are skipped with that reason. Every window a test opens is destroyed by the test.
 
-On Linux with SBCL 2.5.2, `helper-refuses-bad-arguments` can fail with `Memory fault at (nil) (pc=(nil), ...)`, where `sp` is `fp` - 8. That is a fault in SBCL, not in this library: a child process ended during a garbage collection ([process-backend-uiop#82](https://github.com/egao1980/process-backend-uiop/issues/82)). A failure with any other signature is not this fault.
+On Linux with SBCL 2.5.2, `helper-refuses-bad-arguments` can fail with `Memory fault at (nil) (pc=(nil), ...)`, where `sp` is `fp` - 8. That is a fault in SBCL, not in this library: a child process ended during a garbage collection ([process-backend-uiop#82](https://github.com/egao1980/process-backend-uiop/issues/82)). SBCL 2.5.8 has the fix, and 2.6.11 did not show the fault. A failure with any other signature is not this fault.
 
 ## Platforms (0.12.0.3)
 
