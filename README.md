@@ -149,7 +149,7 @@ cl-repo test --system cl-stack-webview
 
 Rove, 22 tests. Tests that open a window are opt-in: set `CL_STACK_WEBVIEW_WINDOW_TESTS` (not empty, not `0`) in a desktop session; otherwise they are skipped with that reason. Every window a test opens is destroyed by the test.
 
-## Platforms (0.12.0.1)
+## Platforms (0.12.0.2)
 
 | | Windows amd64 | Linux amd64, arm64 | macOS arm64 |
 |---|---|---|---|

@@ -1,5 +1,5 @@
 (defsystem "cl-stack-webview"
-  :version "0.12.0.1"
+  :version "0.12.0.2"
   :description "System webview natives (WebView2, WKWebView, WebKitGTK), a thin CFFI layer and the helper executable for cl-stack UI backends"
   :author "Nikolai Matiushev"
   :license "MIT"

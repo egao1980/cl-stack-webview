@@ -129,3 +129,39 @@ jobs:
         README.md
         NOTICE
     secrets: inherit
+
+  # The published package, as a consumer gets it: the helper must be there and
+  # runnable (#4). `--version` opens no window. On Linux only the execute bit is
+  # checked: the runner has no WebKitGTK to link the helper against.
+  verify:
+    needs: [route, publish, resolve-version]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.runner] || matrix.runner }}
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      V: ${{ needs.resolve-version.outputs.version }}
+    steps:
+      - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
+
+      - name: Install the published package and check the helper
+        shell: bash
+        run: |
+          store="$RUNNER_TEMP/webview-store"
+          command -v cygpath >/dev/null 2>&1 && store="$(cygpath -m "$store")"
+          rm -rf "$store"; mkdir -p "$store"
+          export XDG_DATA_HOME="$store"
+          ros +Q -- "${CL_REPOSITORY_CLIENT_DIR%/}/roswell/cl-repo.ros" \
+            install "cl-stack-webview:$V" --no-deps </dev/null
+          name=cl-stack-webview-helper
+          [ "$RUNNER_OS" = Windows ] && name="$name.exe"
+          helper="$(find "$store" -name "$name" -type f | head -1)"
+          [ -n "$helper" ] || { echo "::error::no $name in cl-stack-webview $V"; exit 1; }
+          ls -l "$helper"
+          [ -x "$helper" ] || { echo "::error::$name has no execute bit"; exit 1; }
+          [ "$RUNNER_OS" = Linux ] || "$helper" --version
